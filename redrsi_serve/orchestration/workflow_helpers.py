@@ -277,6 +277,7 @@ def compute_workload_vs_launch_diagnostics(
             "Inspect `vllm_ascend` high-leverage knobs: `enable_flashcomm1`, `enable_expert_parallel` (TP-only vs EP), "
             "`speculative_config.num_speculative_tokens`, `attention_config.indexer_kv_dtype`, "
             "`enable_static_kernel`+`enable_super_kernel`, `cudagraph_mode` (`FULL_DECODE_ONLY` / `PIECEWISE`), "
+            "NOTE: Ascend 910C does NOT support FP8 — do NOT propose `fp8`/`fp8_e4m3` for `kv_cache_dtype` or `indexer_kv_dtype` (use `bfloat16`/`int8` only). "
             "`enable_npugraph_ex`, `multistream_overlap_shared_expert`, and `enable_shared_expert_dp`."
         )
     if isinstance(cg_bs, int) and cg_bs < min(per_replica, int(max_run or per_replica)):

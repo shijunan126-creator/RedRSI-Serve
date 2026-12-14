@@ -73,6 +73,31 @@ from redrsi_serve.source_control import clone_independent
 from redrsi_serve.workload_observation import observe_sglang_workers
 
 
+def _parse_cfg_dict(val: Any) -> Dict[str, Any]:
+    if isinstance(val, dict):
+        return val
+    if isinstance(val, str) and val.strip().startswith("{"):
+        try:
+            obj = json.loads(val)
+            return obj if isinstance(obj, dict) else {}
+        except Exception:
+            return {}
+    return {}
+
+
+def _has_heavy_compile_config(boot_launch: Optional[Dict[str, Any]]) -> bool:
+    """Return True when launch config requests heavy first-time kernel/graph compilation."""
+    if not isinstance(boot_launch, dict):
+        return False
+    add_cfg = _parse_cfg_dict(boot_launch.get("additional_config"))
+    ascend_comp = _parse_cfg_dict(add_cfg.get("ascend_compilation_config"))
+    if ascend_comp.get("enable_static_kernel") or ascend_comp.get("enable_super_kernel"):
+        return True
+    comp_cfg = _parse_cfg_dict(boot_launch.get("compilation_config"))
+    cg_mode = str(comp_cfg.get("cudagraph_mode") or "").upper()
+    return "PIECEWISE" in cg_mode
+
+
 class EngineLifecycleMixin:
     """Manages process environment, IPC weight-cache daemon, startup/restart, and clean shutdown."""
 
@@ -675,21 +700,32 @@ class EngineLifecycleMixin:
                 or (not boot_launch.get("disable_cuda_graph") and not boot_launch.get("disable_decode_cuda_graph"))
             )
             extra_headroom = 150.0 if has_spec_or_cg else 45.0
+            max_boot_timeout_s = max(540.0, float(os.environ.get("REDRSI_MAX_BOOT_TIMEOUT_S", "1200") or "1200"))
+            heavy_compile = _has_heavy_compile_config(boot_launch)
             boot_timeout_s = (
                 max(
                     260.0 if (self.peer_hosts or is_vllm_boot or has_spec_or_cg) else 150.0,
                     min(
-                        540.0,
+                        max_boot_timeout_s if heavy_compile else 540.0,
                         self.baseline_startup_sec * (1.65 if (self.peer_hosts or is_vllm_boot) else 1.45) + extra_headroom,
                     ),
                 )
                 if self.baseline_startup_sec > 0.0
-                else 900.0
+                else max(900.0, max_boot_timeout_s if heavy_compile else 900.0)
             )
+            if heavy_compile:
+                boot_timeout_s = max(boot_timeout_s, max_boot_timeout_s)
+            hard_deadline = t_boot + max_boot_timeout_s
             deadline = time.monotonic() + boot_timeout_s
             last_log_sz = -1
             last_log_growth_ts = time.monotonic()
-            while time.monotonic() < deadline:
+            while True:
+                now_ts = time.monotonic()
+                if now_ts >= deadline:
+                    if (now_ts - last_log_growth_ts) < 60.0 and deadline < hard_deadline:
+                        deadline = min(hard_deadline, now_ts + 60.0)
+                    else:
+                        break
                 if self._stop_requested.is_set():raise InterruptedError('Engine startup cancelled')
                 try:
                     cur_sz = log_path.stat().st_size if log_path.is_file() else 0
@@ -743,7 +779,14 @@ class EngineLifecycleMixin:
                 self.stop_server(keep_weight_cache=True)
             else:
                 self.stop_server()
-            raise RuntimeError(f"Engine startup timed out after {int(boot_timeout_s)}s")
+            tail_note = ""
+            try:
+                non_empty = [ln.strip() for ln in log_path.read_text(encoding="utf-8", errors="replace").splitlines() if ln.strip()]
+                if non_empty:
+                    tail_note = f" | last_log={' // '.join(non_empty[-2:])[:240]}"
+            except OSError:
+                pass
+            raise RuntimeError(f"Engine startup timed out after {int(time.monotonic() - t_boot)}s{tail_note}")
 
         # --- 2-Node Orchestration: Either 1P1D PD-Disaggregated OR Symmetric 2-Node Data-Parallel Pool (`dp_pool`) ---
         disagg_raw = str(self.launch_cfg.get("disaggregation_mode") or "").strip().lower()

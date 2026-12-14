@@ -15,6 +15,7 @@ from redrsi_serve.board import (
 from redrsi_serve.engine import ResidentSGLangEngine
 from redrsi_serve.investigator import TaskNotesManager
 from redrsi_serve.orchestration.scheduler import _normalize_ascend_coupled_configs
+from redrsi_serve.runtime.lifecycle import _has_heavy_compile_config
 from redrsi_serve.orchestration.workflow_helpers import (
     compute_workload_vs_launch_diagnostics,
     summarize_board_breakers_and_ortho,
@@ -181,6 +182,12 @@ class ArchFixesTests(unittest.TestCase):
         self.assertEqual(res["after_ms"], 91.0)
         self.assertEqual(res["eval_telemetry"]["confirm_latencies_ms"], [90.0, 92.0])
 
+
+
+    def test_has_heavy_compile_config(self):
+        self.assertFalse(_has_heavy_compile_config({"additional_config": {"ascend_compilation_config": {"enable_static_kernel": False}}}))
+        self.assertTrue(_has_heavy_compile_config({"additional_config": json.dumps({"ascend_compilation_config": {"enable_static_kernel": True, "enable_super_kernel": True}})}))
+        self.assertTrue(_has_heavy_compile_config({"compilation_config": {"cudagraph_mode": "FULL_AND_PIECEWISE"}}))
 
 if __name__ == "__main__":
     unittest.main()
