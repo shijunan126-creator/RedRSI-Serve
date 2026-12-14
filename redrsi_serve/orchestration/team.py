@@ -154,8 +154,8 @@ def build_system_prompt_for_role(
             else ""
         )
         rules.append(
-            "3. LIVE CLI SCHEMA & WEIGHT-RESIDENT PRIORITY (`your_allowed_acl`):\n"
-            "   - STRONGLY PREFER weight-resident source/kernel `\"edits\"` and `hot_resident_launch_keys` (<15s zero-restart evaluation!) over `cold_restart_launch_keys`.\n"
+            "3. LIVE CLI SCHEMA & FULL-STACK RESTART EVALUATION (`your_allowed_acl`):\n"
+            "   - Clean full service restarts (`structural_reload`, clean full-stack restart) are ENABLED for all roles; both high-leverage source/Triton/fusion/comm `\"edits\"` AND launch/env configs are equally welcome — do NOT shy away from deep kernel/model/comm edits, and do NOT waste a full-restart slot on trivial micro-edits (<1% expected gain).\n"
             "   - Never guess flag names or enum strings; strictly obey boolean types and `choices` in `valid_launch_flags_schema`."
             + stage_note
         )

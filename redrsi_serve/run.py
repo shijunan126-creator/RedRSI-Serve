@@ -102,7 +102,14 @@ def _run_controller_foreground(args: argparse.Namespace, run_dir: pathlib.Path) 
         shared_prefix_tokens=int(getattr(args, "shared_prefix_tokens", 0)),
         input_len_buckets=str(getattr(args, "input_len_buckets", "")),
         agent_session_spec=str(getattr(args, "agent_session_spec", "") or ""),
-        disable_hot_runtime=is_non_rsi_control,
+        disable_hot_runtime=(
+            is_non_rsi_control
+            or (
+                os.environ["REDRSI_FORCE_COLD_RESTART"].strip() == "1"
+                if "REDRSI_FORCE_COLD_RESTART" in os.environ
+                else os.path.exists("/dev/davinci_manager")
+            )
+        ),
         skip_runtime_profiling=is_bare_direct,
     )
     if args.engine_env_json:

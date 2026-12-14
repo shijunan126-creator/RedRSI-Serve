@@ -698,9 +698,11 @@ class EngineLifecycleMixin:
                 if cur_sz != last_log_sz:
                     last_log_sz = cur_sz
                     last_log_growth_ts = time.monotonic()
-                elif self.baseline_startup_sec > 0.0 and (time.monotonic() - t_boot) > 45.0 and (time.monotonic() - last_log_growth_ts) > 85.0:
-                    self.stop_server()
-                    raise RuntimeError(f"Engine startup stalled (0 bytes log output for 85s; fast-aborted instead of waiting {int(boot_timeout_s)}s)")
+                elif self.baseline_startup_sec > 0.0:
+                    stall_timeout_s = max(30.0, float(os.environ.get("REDRSI_STARTUP_STALL_TIMEOUT_S", "300")))
+                    if (time.monotonic() - t_boot) > 45.0 and (time.monotonic() - last_log_growth_ts) > stall_timeout_s:
+                        self.stop_server()
+                        raise RuntimeError(f"Engine startup stalled (0 bytes log output for {int(stall_timeout_s)}s; fast-aborted instead of waiting {int(boot_timeout_s)}s)")
                 from redrsi_serve.diagnostics import terminal_startup_failure
                 fatal=terminal_startup_failure(log_path)
                 if fatal:

@@ -303,7 +303,7 @@ class EngineWorkspaceMixin:
             candidates.append(("safetensors_load_strategy", "prefetch"))
             if has_engram:
                 candidates.append(("engram_config", '{"cpu_offload":true,"dp_shared_memory":false,"embedding_across_dp":false}'))
-            if self._vllm_control_enabled:
+            if self._vllm_control_enabled and not getattr(self, "disable_hot_runtime", False):
                 candidates.extend([
                     ('worker_extension_cls','orsi_vllm_worker.RSIWorkerExtension'),
                     ('profiler_config',{'profiler':'torch','torch_profiler_dir':str(self.run_dir/'vllm_profiles'),
@@ -638,6 +638,8 @@ class EngineWorkspaceMixin:
             language_only=bool(self.launch_cfg.get("language_only", True)),
         )
         self._build_deterministic_inputs()
+        if getattr(self, "disable_hot_runtime", False):
+            self.launch_cfg.pop("worker_extension_cls", None)
         self.start_or_restart_server()
         self._lock_verified_golden_reference()
         if saved_probe_ms > 0:

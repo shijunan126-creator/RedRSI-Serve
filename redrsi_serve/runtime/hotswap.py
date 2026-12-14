@@ -19,6 +19,7 @@ import shlex
 import shutil
 import signal
 import socket
+import statistics
 import subprocess
 import sys
 import threading
@@ -694,7 +695,15 @@ class EngineHotSwapMixin:
                         "eval_telemetry": tel,
                     }
 
-            if needs_structural_restart and wave_res is None and getattr(self, "golden_speed_inputs", None):
+            if needs_structural_restart and os.environ.get("REDRSI_FULL_WARMUP_DISCARD", "0").strip() == "1":
+                self._eval_phase('full_workload_warmup')
+                warmup = self._run_speed_once()
+                warmup_dir = self.run_dir / 'eval_warmups'
+                warmup_dir.mkdir(exist_ok=True)
+                (warmup_dir / (hashlib.sha256(req.req_id.encode()).hexdigest()[:16] + '.json')).write_text(
+                    json.dumps({'req_id': req.req_id, 'scope': 'full discard warmup', 'result': warmup}, indent=2)
+                )
+            elif needs_structural_restart and wave_res is None and getattr(self, "golden_speed_inputs", None):
                 # Fast 16-token micro-warmup (~2-3s) instead of repeating a 30-60s full benchmark warmup!
                 self._eval_phase('full_workload_warmup')
                 micro_n = min(len(self.golden_speed_inputs), max(8, self.speed_concurrency))
@@ -725,8 +734,32 @@ class EngineHotSwapMixin:
             cand_ms = s1["latency_ms"]
             cand_tok_s = s1["output_tok_s"]
             threshold_ms = current_best_ms / (1.0 + min_gain_pct / 100.0)
+            confirm_runs = max(1, int(os.environ.get("REDRSI_CONFIRM_RUNS", "1") or "1"))
+
+            if cand_ms <= threshold_ms and confirm_runs > 1:
+                confirm_res = [s1]
+                for _ci in range(confirm_runs - 1):
+                    self._eval_phase(f"confirm_benchmark_{_ci + 2}")
+                    s_extra = self._run_speed_once()
+                    confirm_res.append(s_extra)
+                    if s_extra["error_rate"] > float(self.slo_contract["max_error_rate"]):
+                        tel["confirm_latencies_ms"] = [round(r["latency_ms"], 2) for r in confirm_res]
+                        _rollback_all(mark_server_dirty=needs_structural_restart)
+                        return {
+                            "accepted": False,
+                            "apply_mode": apply_mode,
+                            "unit_test_passed": True,
+                            "byte_exact_passed": True,
+                            "gpu_eval_sec": round(time.monotonic() - t0, 2),
+                            "reject_reason": f"SLO violation during confirm run: error_rate={s_extra['error_rate']} > 0",
+                            "eval_telemetry": tel,
+                        }
+                tel["confirm_latencies_ms"] = [round(r["latency_ms"], 2) for r in confirm_res]
+                cand_ms = round(float(statistics.median(r["latency_ms"] for r in confirm_res)), 2)
+                cand_tok_s = round(float(statistics.median(r["output_tok_s"] for r in confirm_res)), 2)
 
             if cand_ms <= threshold_ms:
+                self._drift_slower_streak = 0
                 self._eval_phase("commit")
                 # Do not clear the resident rollback stack until the candidate
                 # has a real, checked, reproducible source/config commit.
@@ -759,6 +792,14 @@ class EngineHotSwapMixin:
                     "eval_telemetry": tel,
                 }
 
+            if cand_ms > current_best_ms * 1.02:
+                self._drift_slower_streak = int(getattr(self, "_drift_slower_streak", 0) or 0) + 1
+            else:
+                self._drift_slower_streak = 0
+            drift_limit = max(0, int(os.environ.get("REDRSI_DRIFT_REBASELINE_STREAK", "0") or "0"))
+            if drift_limit > 0 and self._drift_slower_streak >= drift_limit:
+                tel["baseline_drift_warning"] = True
+                tel["drift_slower_streak"] = self._drift_slower_streak
             _rollback_all(mark_server_dirty=needs_structural_restart)
             delta_pct = ((current_best_ms - cand_ms) / current_best_ms) * 100.0
             dead_note = f" | {tel['dead_code_warning']}" if tel.get("dead_code_warning") else ""

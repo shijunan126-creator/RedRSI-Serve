@@ -24,6 +24,33 @@ from redrsi_serve.board import (
 from redrsi_serve.engine import ResidentSGLangEngine
 
 
+def _normalize_ascend_coupled_configs(req: PatchRequest) -> None:
+    """Auto-satisfy coupled Ascend config invariants (e.g. enable_super_kernel requires enable_static_kernel)."""
+    for attr in ("launch_updates", "prefill_launch_updates", "decode_launch_updates"):
+        updates = getattr(req, attr, None)
+        if not isinstance(updates, dict) or "additional_config" not in updates:
+            continue
+        raw = updates.get("additional_config")
+        was_str = isinstance(raw, str)
+        if was_str:
+            try:
+                cfg = json.loads(raw)
+            except Exception:
+                continue
+        elif isinstance(raw, dict):
+            cfg = dict(raw)
+        else:
+            continue
+        if not isinstance(cfg, dict):
+            continue
+        comp = cfg.get("ascend_compilation_config")
+        if isinstance(comp, dict) and comp.get("enable_super_kernel") and not comp.get("enable_static_kernel"):
+            comp = dict(comp)
+            comp["enable_static_kernel"] = True
+            cfg["ascend_compilation_config"] = comp
+            updates["additional_config"] = json.dumps(cfg) if was_str else cfg
+
+
 def _resolve_acl_verifier():
     facade = sys.modules.get("redrsi_serve.scheduler_and_agents")
     if facade is not None and hasattr(facade, "verify_role_write_acl_and_hygiene"):
@@ -442,7 +469,7 @@ class CentralGPUScheduler:
             | set(req.prefill_launch_updates or {})
             | set(req.decode_launch_updates or {})
         )
-        hot_channel_ready = bool(getattr(self.engine, "_hook_supported", False) or getattr(self.engine, "_vllm_control_enabled", False))
+        hot_channel_ready = (not cold_only_rt) and bool(getattr(self.engine, "_hook_supported", False) or getattr(self.engine, "_vllm_control_enabled", False))
         if hasattr(self.engine, "requires_structural_reload"):
             cls_res = classify_engine_modification(
                 req,
@@ -573,6 +600,7 @@ class CentralGPUScheduler:
                 fut.set_result(rec)
                 return
         if is_cold and hasattr(self.engine, 'engine_kind') and not is_direct_mode:
+            _normalize_ascend_coupled_configs(req)
             self.board.update_agent_status(req.agent_id,req.role,'native_config_preflight',
                                            'Checking installed engine configuration on CPU',req.target_scope)
             try:

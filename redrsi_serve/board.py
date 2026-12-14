@@ -42,6 +42,31 @@ from redrsi_serve.governance.sandbox import (
 
 
 # ---------------------------------------------------------------------------
+# Infrastructure / Harness Mechanism Rejection Classifier
+# ---------------------------------------------------------------------------
+
+INFRA_MECHANISM_REJECT_TOKENS = (
+    "Cold-restart rate gate",
+    "Connection refused",
+    "timed out",
+    "System stopped:",
+    "Scheduler error:",
+    "unrecognized arguments: ----",
+    "Duplicate patch",
+    "Hot code swap failed",
+    "NPUCachingAllocator",
+    "Engine startup stalled",
+    "Engine startup cancelled",
+)
+
+
+def is_infra_or_mechanism_reject(reject_reason: str) -> bool:
+    """Return True when a rejection came from harness/infra limits rather than candidate performance/correctness."""
+    reason = str(reject_reason or "")
+    return any(tok in reason for tok in INFRA_MECHANISM_REJECT_TOKENS)
+
+
+# ---------------------------------------------------------------------------
 # Shared Optimization Kanban Board (Thread-Safe Single Source of Truth)
 # ---------------------------------------------------------------------------
 
@@ -154,7 +179,7 @@ class SharedOptimizationBoard:
             for a in self.accepted_ledger:
                 self._seen_fingerprints[a.fingerprint] = f"already accepted in #{a.seq_id}"
             for r in self.rejected_ledger:
-                if not any(x in r.reject_reason for x in ("Cold-restart rate gate", "Connection refused", "timed out", "System stopped:", "Scheduler error:")):
+                if not is_infra_or_mechanism_reject(r.reject_reason):
                     self._seen_fingerprints[r.fingerprint] = f"already rejected in #{r.seq_id}: {r.reject_reason[:80]}"
             for ag in (d.get("agents") or []):
                 aid = str(ag.get("agent_id") or "")
@@ -442,21 +467,7 @@ class SharedOptimizationBoard:
                     "dead_path_hits": 0,
                 },
             )
-            is_transient = (not accepted) and (
-                any(
-                    tok in rec.reject_reason
-                    for tok in (
-                        "Cold-restart rate gate",
-                        "unrecognized arguments: ----",
-                        "System stopped:",
-                        "Scheduler error:",
-                    )
-                )
-                or (
-                    apply_mode == "precheck_reject"
-                    and any(tok in rec.reject_reason for tok in ("Connection refused", "timed out"))
-                )
-            )
+            is_transient = (not accepted) and is_infra_or_mechanism_reject(rec.reject_reason)
             if not is_transient:
                 ag_info["submissions"] = int(ag_info.get("submissions") or 0) + 1
                 if apply_mode != "precheck_reject":

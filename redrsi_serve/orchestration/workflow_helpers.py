@@ -10,6 +10,7 @@ import threading
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 from redrsi_serve.board import (
+    is_infra_or_mechanism_reject,
     IMMUTABLE_LAUNCH_KEYS,
     ROLE_WRITE_ACLS,
     _glob_matches,
@@ -242,14 +243,41 @@ def compute_workload_vs_launch_diagnostics(
             f"CHECKPOINT_SPECULATIVE_HEAD_AVAILABLE: Model checkpoint embeds native speculative config `{spec_hints}` while speculative decoding is currently OFF. "
             "Inspect engine speculative flags (`speculative_algorithm` / `speculative_config`, e.g. `NEXTN`, `DSPARK`, `DFLY`, `mtp`) and verify loader compatibility."
         )
-    # 4. Ascend Native `additional_config` & `compilation_config` Opportunity
+    # 4. Ascend Native `additional_config`, `compilation_config`, Graph Padding & Engram Offload Opportunity
     if vendor == "ascend":
-        add_cfg = str(accepted_launch.get("additional_config") or "")
-        comp_cfg = str(accepted_launch.get("compilation_config") or "")
+        raw_add = accepted_launch.get("additional_config")
+        raw_comp = accepted_launch.get("compilation_config")
+        raw_eng = accepted_launch.get("engram_config")
+        add_cfg = str(raw_add or "")
+        comp_cfg = str(raw_comp or "")
+        ascend_hints = []
+        comp_obj = raw_comp if isinstance(raw_comp, dict) else None
+        if isinstance(raw_comp, str) and raw_comp.strip().startswith("{"):
+            try:
+                comp_obj = json.loads(raw_comp)
+            except Exception:
+                comp_obj = None
+        if isinstance(comp_obj, dict) and concurrency >= 2:
+            cap_sizes = comp_obj.get("decode_cudagraph_capture_request_sizes") or []
+            if isinstance(cap_sizes, list) and cap_sizes and concurrency not in cap_sizes:
+                next_ge = min((s for s in cap_sizes if isinstance(s, int) and s >= concurrency), default=None)
+                waste = f" (currently pads {concurrency}->{next_ge}, +{int(((next_ge - concurrency) / concurrency) * 100)}% wasted decode compute)" if next_ge else ""
+                ascend_hints.append(f"concurrency={concurrency} is MISSING from decode_cudagraph_capture_request_sizes={cap_sizes}{waste}")
+        eng_obj = raw_eng if isinstance(raw_eng, dict) else None
+        if isinstance(raw_eng, str) and raw_eng.strip().startswith("{"):
+            try:
+                eng_obj = json.loads(raw_eng)
+            except Exception:
+                eng_obj = None
+        if isinstance(eng_obj, dict) and eng_obj.get("cpu_offload") is True:
+            ascend_hints.append("engram_config.cpu_offload=True (test cpu_offload=False if HBM headroom allows keeping PLE/Engram weights on NPU)")
+        hint_suffix = (" | DETECTED_GAPS: " + "; ".join(ascend_hints)) if ascend_hints else ""
         notes.append(
-            f"ASCEND_NATIVE_CONFIG_CHECK: current `compilation_config={comp_cfg!r}`, `additional_config={add_cfg!r}`. "
-            "Inspect `vllm_ascend` for `cudagraph_mode` (`FULL_DECODE_ONLY` / `PIECEWISE`), `enable_flashcomm1`, `enable_npugraph_ex`, "
-            "`multistream_overlap_shared_expert`, `enable_shared_expert_dp`, and `swa_bounded_replay`."
+            f"ASCEND_NATIVE_CONFIG_CHECK: current `compilation_config={comp_cfg!r}`, `additional_config={add_cfg!r}`{hint_suffix}. "
+            "Inspect `vllm_ascend` high-leverage knobs: `enable_flashcomm1`, `enable_expert_parallel` (TP-only vs EP), "
+            "`speculative_config.num_speculative_tokens`, `attention_config.indexer_kv_dtype`, "
+            "`enable_static_kernel`+`enable_super_kernel`, `cudagraph_mode` (`FULL_DECODE_ONLY` / `PIECEWISE`), "
+            "`enable_npugraph_ex`, `multistream_overlap_shared_expert`, and `enable_shared_expert_dp`."
         )
     if isinstance(cg_bs, int) and cg_bs < min(per_replica, int(max_run or per_replica)):
         target_bs = min(per_replica, int(max_run or per_replica))
@@ -298,7 +326,7 @@ def summarize_board_breakers_and_ortho(
     file_fail_counts: Dict[str, int] = {}
     for r in rej_list:
         reason = str(r.get("reject_reason") or "")
-        if "Cold-restart rate gate" in reason or "Duplicate patch" in reason:
+        if is_infra_or_mechanism_reject(reason):
             continue
         scope = str(r.get("target_scope") or "")
         if scope.startswith("launch::"):

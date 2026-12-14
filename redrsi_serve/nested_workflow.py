@@ -30,6 +30,7 @@ from redrsi_serve.board import (
     SharedOptimizationBoard,
     _glob_matches,
     is_foreign_or_unused_file,
+    is_infra_or_mechanism_reject,
     verify_role_write_acl_and_hygiene,
 )
 from redrsi_serve.fast_screen import validate_topology_memory_coupling
@@ -967,10 +968,7 @@ class ParallelNestedWorkflowRunner:
             # =================================================================
             tel_str = json.dumps(rec.eval_telemetry, ensure_ascii=False) if rec.eval_telemetry else "{}"
             fleet_str = f" | Fleet autoscaling: {fleet_notes}" if fleet_notes else ""
-            is_transient_rej = (not rec.accepted) and any(
-                t in rec.reject_reason
-                for t in ("Cold-restart rate gate", "Connection refused", "timed out", "unrecognized arguments: ----")
-            )
+            is_transient_rej = (not rec.accepted) and is_infra_or_mechanism_reject(rec.reject_reason)
 
             if rec.accepted:
                 self.consecutive_gpu_non_adopt = 0
@@ -1004,7 +1002,14 @@ class ParallelNestedWorkflowRunner:
                     req.target_scope,
                 )
             else:
-                if rec.apply_mode != "precheck_reject" and not is_transient_rej:
+                if rec.apply_mode != "precheck_reject" and is_transient_rej:
+                    self.task_notes.record_round_outcome(
+                        round_num=rec.seq_id,
+                        outcome_class="INFRA_RETRYABLE",
+                        hypothesis=f"[{self.role}] `{rec.target_scope}`: {rec.hypothesis}",
+                        result_summary=f"[infra_retryable] {rec.reject_reason[:180]}",
+                    )
+                elif rec.apply_mode != "precheck_reject" and not is_transient_rej:
                     self.consecutive_gpu_non_adopt += 1
                     self.task_notes.record_round_outcome(
                         round_num=rec.seq_id,

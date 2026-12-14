@@ -4,7 +4,6 @@ Unlike the native convenience RPC, all DP engine acknowledgements are retained.
 This module deliberately does not enable the unrestricted developer API.
 """
 
-from __future__ import annotations
 
 import asyncio
 import hmac
