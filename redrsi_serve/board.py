@@ -60,10 +60,29 @@ INFRA_MECHANISM_REJECT_TOKENS = (
 )
 
 
+STARTUP_COMPILE_REPAIRABLE_TOKENS = (
+    "Engine exited during startup",
+    "Terminal worker failure",
+    "Engine startup stalled",
+    "Engine startup timed out",
+    "compile_reject",
+    "op_compiler",
+    "ValidationError",
+)
+
+
 def is_infra_or_mechanism_reject(reject_reason: str) -> bool:
     """Return True when a rejection came from harness/infra limits rather than candidate performance/correctness."""
     reason = str(reject_reason or "")
     return any(tok in reason for tok in INFRA_MECHANISM_REJECT_TOKENS)
+
+
+def is_repairable_startup_or_compile_failure(reject_reason: str, apply_mode: str = "") -> bool:
+    """Return True when a failure indicates a startup/compile error that should be diagnosed and repaired."""
+    if str(apply_mode or "") == "compile_reject":
+        return True
+    reason = str(reject_reason or "")
+    return any(tok in reason for tok in STARTUP_COMPILE_REPAIRABLE_TOKENS)
 
 
 # ---------------------------------------------------------------------------

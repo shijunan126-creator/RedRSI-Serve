@@ -85,6 +85,53 @@ def _parse_cfg_dict(val: Any) -> Dict[str, Any]:
     return {}
 
 
+_ACTIVE_COMPILER_NAMES = (
+    "op_compiler", "bisheng", "ccec", "aicpu", "triton",
+    "ptxas", "nvcc", "cc1plus", "clang", "g++", "ninja", "cmake",
+)
+
+
+def _has_active_compile_descendant(root_pid: Optional[int]) -> bool:
+    """Return True if root_pid currently has any live compiler descendant in /proc."""
+    if not root_pid or root_pid <= 0:
+        return False
+    proc_root = pathlib.Path("/proc")
+    if not proc_root.is_dir():
+        return False
+    children_by_ppid: Dict[int, List[int]] = {}
+    info_by_pid: Dict[int, str] = {}
+    try:
+        for entry in proc_root.iterdir():
+            if not entry.name.isdigit():
+                continue
+            pid = int(entry.name)
+            try:
+                stat_txt = (entry / "stat").read_text(encoding="utf-8", errors="ignore")
+                rparen = stat_txt.rfind(")")
+                if rparen <= 0:
+                    continue
+                rest = stat_txt[rparen + 2:].split()
+                ppid = int(rest[1]) if len(rest) > 1 else 0
+                children_by_ppid.setdefault(ppid, []).append(pid)
+                cmd = (entry / "cmdline").read_bytes().replace(b"\x00", b" ").decode("utf-8", errors="ignore")
+                info_by_pid[pid] = (stat_txt[:rparen] + " " + cmd).lower()
+            except OSError:
+                continue
+        stack = list(children_by_ppid.get(root_pid, []))
+        seen = {root_pid}
+        while stack:
+            cur = stack.pop()
+            if cur in seen:
+                continue
+            seen.add(cur)
+            if any(name in info_by_pid.get(cur, "") for name in _ACTIVE_COMPILER_NAMES):
+                return True
+            stack.extend(children_by_ppid.get(cur, []))
+    except OSError:
+        return False
+    return False
+
+
 def _has_heavy_compile_config(boot_launch: Optional[Dict[str, Any]]) -> bool:
     """Return True when launch config requests heavy first-time kernel/graph compilation."""
     if not isinstance(boot_launch, dict):
@@ -715,15 +762,20 @@ class EngineLifecycleMixin:
             )
             if heavy_compile:
                 boot_timeout_s = max(boot_timeout_s, max_boot_timeout_s)
-            hard_deadline = t_boot + max_boot_timeout_s
+            hard_cap_s = max(0.0, float(os.environ.get("REDRSI_HARD_BOOT_CAP_S", "0") or "0"))
+            stall_timeout_s = max(30.0, float(os.environ.get("REDRSI_STARTUP_STALL_TIMEOUT_S", "300")))
             deadline = time.monotonic() + boot_timeout_s
             last_log_sz = -1
             last_log_growth_ts = time.monotonic()
             while True:
                 now_ts = time.monotonic()
+                proc_pid = getattr(self.proc, "pid", None) if self.proc is not None else None
+                compiler_alive = _has_active_compile_descendant(proc_pid)
                 if now_ts >= deadline:
-                    if (now_ts - last_log_growth_ts) < 60.0 and deadline < hard_deadline:
-                        deadline = min(hard_deadline, now_ts + 60.0)
+                    within_cap = (hard_cap_s <= 0.0) or ((now_ts - t_boot) < hard_cap_s)
+                    making_progress = ((now_ts - last_log_growth_ts) < stall_timeout_s) or compiler_alive
+                    if within_cap and making_progress:
+                        deadline = now_ts + 60.0
                     else:
                         break
                 if self._stop_requested.is_set():raise InterruptedError('Engine startup cancelled')
@@ -735,8 +787,7 @@ class EngineLifecycleMixin:
                     last_log_sz = cur_sz
                     last_log_growth_ts = time.monotonic()
                 elif self.baseline_startup_sec > 0.0:
-                    stall_timeout_s = max(30.0, float(os.environ.get("REDRSI_STARTUP_STALL_TIMEOUT_S", "300")))
-                    if (time.monotonic() - t_boot) > 45.0 and (time.monotonic() - last_log_growth_ts) > stall_timeout_s:
+                    if (time.monotonic() - t_boot) > 45.0 and (time.monotonic() - last_log_growth_ts) > stall_timeout_s and not compiler_alive:
                         self.stop_server()
                         raise RuntimeError(f"Engine startup stalled (0 bytes log output for {int(stall_timeout_s)}s; fast-aborted instead of waiting {int(boot_timeout_s)}s)")
                 from redrsi_serve.diagnostics import terminal_startup_failure

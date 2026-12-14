@@ -31,6 +31,7 @@ from redrsi_serve.board import (
     _glob_matches,
     is_foreign_or_unused_file,
     is_infra_or_mechanism_reject,
+    is_repairable_startup_or_compile_failure,
     verify_role_write_acl_and_hygiene,
 )
 from redrsi_serve.fast_screen import validate_topology_memory_coupling
@@ -970,7 +971,13 @@ class ParallelNestedWorkflowRunner:
             fleet_str = f" | Fleet autoscaling: {fleet_notes}" if fleet_notes else ""
             is_transient_rej = (not rec.accepted) and is_infra_or_mechanism_reject(rec.reject_reason)
 
+            repair_map = getattr(self, "_repair_attempts_by_scope", None)
+            if not isinstance(repair_map, dict):
+                repair_map = {}
+                self._repair_attempts_by_scope = repair_map
+
             if rec.accepted:
+                repair_map.pop(rec.target_scope, None)
                 self.consecutive_gpu_non_adopt = 0
                 self.doctor_directive = ""
                 self.doctor_pinned_targets = []
@@ -1002,7 +1009,26 @@ class ParallelNestedWorkflowRunner:
                     req.target_scope,
                 )
             else:
-                if rec.apply_mode != "precheck_reject" and is_transient_rej:
+                is_repairable = is_repairable_startup_or_compile_failure(rec.reject_reason, rec.apply_mode)
+                repair_cnt = int(repair_map.get(rec.target_scope, 0) or 0)
+                if rec.apply_mode != "precheck_reject" and is_repairable and repair_cnt < 2:
+                    repair_map[rec.target_scope] = repair_cnt + 1
+                    diag_raw = (rec.eval_telemetry or {}).get("diagnostics") or ""
+                    diag_snippet = str(diag_raw)[:280]
+                    self.task_notes.record_round_outcome(
+                        round_num=rec.seq_id,
+                        outcome_class="REPAIR_NEEDED",
+                        hypothesis=f"[{self.role}] `{rec.target_scope}`: {rec.hypothesis}",
+                        result_summary=f"[repair_needed {repair_cnt + 1}/2] {rec.reject_reason[:180]}",
+                    )
+                    self.doctor_directive = (
+                        f"DIAGNOSE & REPAIR (attempt {repair_cnt + 1}/2) on `{rec.target_scope}`: "
+                        f"The last trial failed during startup/compilation (`{rec.reject_reason[:200]}`). "
+                        f"Diagnostics: {diag_snippet}. Do NOT abandon this direction yet — inspect the root cause, "
+                        "fix the missing flag/code/env/compile issue, and resubmit a repaired candidate."
+                    )
+                    self.doctor_pinned_targets = [rec.target_scope]
+                elif rec.apply_mode != "precheck_reject" and is_transient_rej:
                     self.task_notes.record_round_outcome(
                         round_num=rec.seq_id,
                         outcome_class="INFRA_RETRYABLE",
@@ -1031,7 +1057,7 @@ class ParallelNestedWorkflowRunner:
                 self.board.update_agent_status(
                     self.agent_id,
                     self.role,
-                    "6/6_rejected",
+                    "6/6_repair_queued" if (rec.apply_mode != "precheck_reject" and is_repairable and repair_cnt < 2) else "6/6_rejected",
                     rec.reject_reason[:90],
                     req.target_scope,
                 )

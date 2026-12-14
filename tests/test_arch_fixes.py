@@ -11,11 +11,12 @@ from redrsi_serve.board import (
     PatchRequest,
     SharedOptimizationBoard,
     is_infra_or_mechanism_reject,
+    is_repairable_startup_or_compile_failure,
 )
 from redrsi_serve.engine import ResidentSGLangEngine
 from redrsi_serve.investigator import TaskNotesManager
 from redrsi_serve.orchestration.scheduler import _normalize_ascend_coupled_configs
-from redrsi_serve.runtime.lifecycle import _has_heavy_compile_config
+from redrsi_serve.runtime.lifecycle import _has_active_compile_descendant, _has_heavy_compile_config
 from redrsi_serve.orchestration.workflow_helpers import (
     compute_workload_vs_launch_diagnostics,
     summarize_board_breakers_and_ortho,
@@ -188,6 +189,25 @@ class ArchFixesTests(unittest.TestCase):
         self.assertFalse(_has_heavy_compile_config({"additional_config": {"ascend_compilation_config": {"enable_static_kernel": False}}}))
         self.assertTrue(_has_heavy_compile_config({"additional_config": json.dumps({"ascend_compilation_config": {"enable_static_kernel": True, "enable_super_kernel": True}})}))
         self.assertTrue(_has_heavy_compile_config({"compilation_config": {"cudagraph_mode": "FULL_AND_PIECEWISE"}}))
+
+
+    def test_repairable_failure_and_compile_liveness(self):
+        self.assertTrue(is_repairable_startup_or_compile_failure("Engine startup timed out after 540s"))
+        self.assertTrue(is_repairable_startup_or_compile_failure("Engine exited during startup: ValidationError"))
+        self.assertTrue(is_repairable_startup_or_compile_failure("any error", apply_mode="compile_reject"))
+        self.assertFalse(is_repairable_startup_or_compile_failure("Insufficient full-bench speedup (-1.0%)"))
+        self.assertFalse(_has_active_compile_descendant(999999999))
+
+        run_dir = self.root / "repair_notes"
+        run_dir.mkdir()
+        notes = TaskNotesManager(run_dir)
+        notes.record_round_outcome(
+            round_num=11,
+            outcome_class="REPAIR_NEEDED",
+            hypothesis="enable_static_kernel + enable_super_kernel",
+            result_summary="[repair_needed 1/2] op_compiler timed out",
+        )
+        self.assertEqual(notes.to_dict()["falsified_hypotheses"], [])
 
 if __name__ == "__main__":
     unittest.main()
